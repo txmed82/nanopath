@@ -495,6 +495,29 @@ def main():
                     meta_loss = sum((nbar / grad_eq_ema[f]).detach() * L for f, L in terms)
                 else:
                     for _, L in terms: meta_loss = meta_loss + L
+
+                # Orthogonal nuisance suppression: penalise cosine similarity between the representative
+                # directions of M+ (biology we want) and M- (technical confounders we want out). This is
+                # additive to GradScale/DANN suppression and forces the metadata guidance branches to
+                # live in orthogonal subspaces of CLS space. Parameter-direction proxy (cheap).
+                lambda_ortho = float(fino_cfg.get("lambda_ortho", 0.0))
+                if lambda_ortho > 0:
+                    plus_dirs, minus_dirs = [], []
+                    for f, sign in fino_disc:
+                        if protos[f].shape[0] == 0:
+                            continue
+                        d = F.normalize(protos[f].mean(0, keepdim=True), dim=-1)
+                        (plus_dirs if sign > 0 else minus_dirs).append(d)
+                    for f, sign in fino_cont:
+                        # first linear layer weight direction as the factor direction
+                        w = predictors[f][0].weight
+                        d = F.normalize(w.mean(0, keepdim=True), dim=-1)
+                        (plus_dirs if sign > 0 else minus_dirs).append(d)
+                    if plus_dirs and minus_dirs:
+                        P = torch.cat(plus_dirs, dim=0)   # n_plus, D
+                        N = torch.cat(minus_dirs, dim=0)  # n_minus, D
+                        cos = F.cosine_similarity(P.unsqueeze(1), N.unsqueeze(0), dim=-1)
+                        meta_loss = meta_loss + lambda_ortho * cos.abs().mean()
         return local_loss + global_loss, jepa_loss, kde, meta_loss
 
     # Held-out validation pass: same DINO + JEPA + KDE losses on `val_batches` of the val split.

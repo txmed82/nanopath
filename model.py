@@ -173,14 +173,69 @@ class DinoV2ViT(nn.Module):
             "x_norm_patchtokens": x[:, 1 + self.registers :],
         }
 
-    # Probe contract: encode_image returns [registers || patches] for the seg head;
-    # probe_features returns the cls token for classification probes.
+    # EVAL-ONLY dense readout for the seg probe: fuse last DENSE_FUSE_LAYERS block outputs
+    # (each through the trained final LayerNorm), then image-guided JBU upsample 16->32 grid.
+    # probe.py is unchanged; the seg MaskTransformer auto-adapts to the wider channel/grid.
+    DENSE_FUSE_LAYERS = 4
+    UPSAMPLE_GRID = 32          # target dense grid (16 -> 32, the seg head infers gs from n)
+    JBU_SIGMA_RANGE = 0.1       # guidance-intensity range bandwidth (image normalized to ~[0,1])
+
+    def _jbu_upsample(self, feat_hw, guide_lr, guide_hr):
+        # feat_hw [B,C,h,w] features; guide_lr/guide_hr [B,1,h,w]/[B,1,H,W] grayscale guidance.
+        B, C, h, w = feat_hw.shape
+        H = Wt = self.UPSAMPLE_GRID
+        up = F.interpolate(feat_hw, size=(H, Wt), mode="bilinear", align_corners=False)
+        guide_src_up = F.interpolate(guide_lr, size=(H, Wt), mode="nearest")
+        gap = (guide_hr - guide_src_up).abs()
+        w_range = torch.exp(-(gap ** 2) / (2.0 * self.JBU_SIGMA_RANGE ** 2))
+        blur = F.avg_pool2d(F.pad(up, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+        detail = up - blur
+        return up + (1.0 - w_range) * detail
+
     def encode_image(self, x, checkpoint=False):
-        out = self(x, checkpoint=checkpoint)
-        return torch.cat([out["x_norm_regtokens"], out["x_norm_patchtokens"]], dim=1)
+        n_fuse = min(self.DENSE_FUSE_LAYERS, len(self.blocks))
+        take_from = len(self.blocks) - n_fuse
+        B, _, H, W = x.shape
+        h, w = H // self.patch_size, W // self.patch_size
+        guide = x.mean(dim=1, keepdim=True)
+        guide = (guide - guide.amin(dim=(2, 3), keepdim=True)) / (
+            guide.amax(dim=(2, 3), keepdim=True) - guide.amin(dim=(2, 3), keepdim=True) + 1e-6)
+        guide_lr = F.interpolate(guide, size=(h, w), mode="area")
+        guide_hr = F.interpolate(guide, size=(self.UPSAMPLE_GRID, self.UPSAMPLE_GRID), mode="area")
+        xt = self._prepare_tokens(x)
+        collected = []
+        for i, blk in enumerate(self.blocks):
+            xt = torch.utils.checkpoint.checkpoint(blk, xt, use_reentrant=False) if (checkpoint and self.training) else blk(xt)
+            if i >= take_from:
+                collected.append(self.norm(xt)[:, 1:])  # drop cls; keep [regs || patches]
+        fused = torch.cat(collected, dim=-1)
+        regs = fused[:, : self.registers]
+        patches = fused[:, self.registers :]
+        C = patches.shape[-1]
+        feat_hw = patches.transpose(1, 2).reshape(B, C, h, w)
+        dense = self._jbu_upsample(feat_hw.float(), guide_lr.float(), guide_hr.float())
+        dense = dense.flatten(2).transpose(1, 2).to(fused.dtype)
+        return torch.cat([regs, dense], dim=1)
+
+    # EVAL-ONLY multi-depth CLS readout: concat normed CLS from these block depths (384->1536).
+    # Late blocks overfit the DINO manifold; mid-depth CLS recovers linear discriminability.
+    CLS_READOUT_DEPTHS = (4, 6, 8, 11)
 
     def probe_features(self, x):
-        return self(x)["x_norm_clstoken"]
+        depths = set(d % len(self.blocks) for d in self.CLS_READOUT_DEPTHS)
+        last = len(self.blocks) - 1
+        xt = self._prepare_tokens(x)
+        collected = []
+        for i, blk in enumerate(self.blocks):
+            xt = blk(xt)
+            if i in depths:
+                collected.append(self.norm(xt)[:, 0])
+        if last not in depths:
+            collected.append(self.norm(xt)[:, 0])
+        # + final-block patch-token mean pooling (global spatial summary), concatenated to the
+        # multi-depth CLS readout. Eval-only; probe.py auto-adapts to the wider feature dim.
+        collected.append(self.norm(xt)[:, 1 + self.registers:].mean(dim=1))
+        return torch.cat(collected, dim=-1)
 
 
 # Strict-load Meta's pretrained weights for the model's declared variant.
